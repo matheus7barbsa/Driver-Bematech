@@ -1,0 +1,286 @@
+<#
+.SYNOPSIS
+    Instalador Automático Bematech MP-4200 - Versão 5.2
+.DESCRIPTION
+    Versão com tratamento especial para portas duplicadas e configuração robusta
+#>
+
+# 1. CONFIGURAÇÕES PRINCIPAIS
+$config = @{
+    UrlDownload = "https://www.bztech.com.br/arquivos/driver-bematech-mp-4200.zip"
+    Modelos = @(
+        @{
+            Numero = 1
+            Nome = "MP-4200 TH"
+            PadraoArquivo = "*TH*Windows*64*"
+            NomesPossiveis = @("Bematech MP-4200 TH", "MP-4200 TH")
+            PortaPadrao = "COM3"
+        },
+        @{
+            Numero = 2
+            Nome = "MP-4200 ADV"
+            PadraoArquivo = "*ADV*Windows*64*"
+            NomesPossiveis = @("Bematech MP-4200 ADV", "MP-4200 ADV")
+            PortaPadrao = "COM4"
+        },
+        @{
+            Numero = 3
+            Nome = "MP-4200 HS"
+            PadraoArquivo = "*HS*Windows*64*"
+            NomesPossiveis = @("Bematech MP-4200 HS", "MP-4200 HS")
+            PortaPadrao = "COM5"
+        }
+    )
+}
+
+# 2. FUNÇÕES AUXILIARES ATUALIZADAS
+function Get-PortaCOM {
+    param($modelo)
+    try {
+        # Detecção automática
+        $porta = Get-WmiObject Win32_SerialPort | 
+                Where-Object { $_.Description -like "*$modelo*" } | 
+                Select-Object -ExpandProperty DeviceID -First 1
+        
+        if ($porta) {
+            Write-Host "  ✓ Porta detectada: $porta" -ForegroundColor Green
+            return $porta
+        }
+
+        # Fallback para portas ativas
+        $portasAtivas = [System.IO.Ports.SerialPort]::GetPortNames()
+        if ($portasAtivas.Count -gt 0) {
+            $portaPadrao = ($config.Modelos | Where-Object { $_.Nome -eq $modelo }).PortaPadrao
+            if ($portasAtivas -contains $portaPadrao) {
+                return $portaPadrao
+            }
+            return $portasAtivas[0]
+        }
+
+        return ($config.Modelos | Where-Object { $_.Nome -eq $modelo }).PortaPadrao
+    }
+    catch {
+        return ($config.Modelos | Where-Object { $_.Nome -eq $modelo }).PortaPadrao
+    }
+}
+
+function Find-ImpressoraInstalada {
+    param($nomesPossiveis)
+    
+    foreach ($nome in $nomesPossiveis) {
+        $impressora = Get-Printer -Name $nome -ErrorAction SilentlyContinue
+        if ($impressora) {
+            Write-Host "  ✓ Impressora encontrada: $($impressora.Name)" -ForegroundColor Green
+            return $impressora
+        }
+    }
+    
+    Write-Host "  ! Nenhuma impressora encontrada com os nomes: $($nomesPossiveis -join ', ')" -ForegroundColor Yellow
+    Write-Host "  ! Lista de impressoras instaladas:" -ForegroundColor Yellow
+    Get-Printer | Select-Object Name, PortName, DriverName | Format-Table -AutoSize
+    
+    return $null
+}
+
+function Get-PortaCorreta {
+    param($portaDetectada)
+    
+    # Verifica se existe porta com prefixo "Bematech"
+    $portaBematech = "Bematech $portaDetectada"
+    $todasPortas = Get-PrinterPort | Select-Object -ExpandProperty Name
+    
+    if ($todasPortas -contains $portaBematech) {
+        Write-Host "  → Encontrada porta dedicada: $portaBematech" -ForegroundColor Cyan
+        return $portaBematech
+    }
+    
+    # Verifica se existe a porta padrão
+    if ($todasPortas -contains $portaDetectada) {
+        return $portaDetectada
+    }
+    
+    # Se não existir nenhuma, cria a porta padrão
+    try {
+        Write-Host "  → Criando nova porta: $portaDetectada" -ForegroundColor Yellow
+        Add-PrinterPort -Name $portaDetectada -ErrorAction Stop
+        return $portaDetectada
+    }
+    catch {
+        Write-Host "  ! Não foi possível criar a porta, usando primeira disponível" -ForegroundColor Red
+        return (Get-PrinterPort | Select-Object -First 1).Name
+    }
+}
+
+function Set-ConfiguracaoImpressora {
+    param($nomesPossiveis, $portaCOM)
+    
+    try {
+        $impressora = Find-ImpressoraInstalada -nomesPossiveis $nomesPossiveis
+        if (-not $impressora) {
+            throw "Impressora não encontrada após instalação"
+        }
+
+        # Obtém a porta correta (com tratamento para versão Bematech)
+        $portaConfig = Get-PortaCorreta -portaDetectada $portaCOM
+        Write-Host "  → Configurando porta: $portaConfig" -ForegroundColor Cyan
+
+        # Verifica se já está configurada corretamente
+        if ($impressora.PortName -eq $portaConfig) {
+            Write-Host "  ✓ Porta já está configurada corretamente" -ForegroundColor Green
+            return $true
+        }
+
+        # Tenta configurar a porta
+        $tentativas = @(
+            { Set-Printer -Name $impressora.Name -PortName $portaConfig -ErrorAction Stop }
+            {
+                $printerWMI = Get-WmiObject -Query "SELECT * FROM Win32_Printer WHERE Name='$($impressora.Name -replace "'","''")'"
+                $printerWMI.PortName = $portaConfig
+                $printerWMI.Put() | Out-Null
+            }
+        )
+
+        foreach ($tentativa in $tentativas) {
+            try {
+                & $tentativa
+                Start-Sleep -Seconds 2
+                
+                # Verificação
+                $impressoraAtualizada = Get-Printer -Name $impressora.Name
+                if ($impressoraAtualizada.PortName -eq $portaConfig) {
+                    Write-Host "  ✓ Porta configurada com sucesso" -ForegroundColor Green
+                    return $true
+                }
+            }
+            catch {
+                Write-Host "  ! Tentativa falhou: $($_.Exception.Message)" -ForegroundColor DarkYellow
+            }
+        }
+
+        throw "Não foi possível configurar a porta $portaConfig"
+    }
+    catch {
+        Write-Host "  ❌ Erro na configuração: $_" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Send-TesteImpressao {
+    param($portaCOM)
+    
+    try {
+        # Remove "Bematech " do nome da porta se existir
+        $portaFisica = $portaCOM -replace "^Bematech ", ""
+        
+        if (-not ([System.IO.Ports.SerialPort]::GetPortNames() -contains $portaFisica)) {
+            throw "Porta física $portaFisica não encontrada"
+        }
+
+        $porta = New-Object System.IO.Ports.SerialPort $portaFisica, 9600
+        $porta.Open()
+        
+        # Comandos ESC/POS para melhor controle
+        $porta.WriteLine("`n`e@")  # Reset
+        $porta.WriteLine("=== TESTE BEMATECH ===")
+        $porta.WriteLine("Modelo: $($modelo.Nome)")
+        $porta.WriteLine("Porta: $portaCOM")
+        $porta.WriteLine("Data: $(Get-Date -Format 'dd/MM/yyyy HH:mm:ss')")
+        $porta.WriteLine("`n`n`n`eE")  # Avançar e ejetar
+        
+        $porta.Close()
+        Write-Host "  ✓ Teste enviado com sucesso" -ForegroundColor Green
+        return $true
+    }
+    catch {
+        Write-Host "  ! Falha no teste: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Show-Menu {
+    Clear-Host
+    Write-Host "`n=== INSTALADOR BEMATECH MP-4200 ===" -ForegroundColor Cyan
+    Write-Host "`nSelecione o modelo a instalar:`n" -ForegroundColor White
+    
+    foreach ($modelo in $config.Modelos) {
+        Write-Host "  [$($modelo.Numero)] $($modelo.Nome)" -ForegroundColor Yellow
+    }
+    
+    Write-Host "`n  [0] Sair" -ForegroundColor Gray
+    $selection = Read-Host "`nDigite o número correspondente"
+    return $selection
+}
+
+# 3. PROCESSO PRINCIPAL
+try {
+    # Mostra menu
+    $selected = Show-Menu
+    if ($selected -eq "0") { exit }
+
+    # Valida seleção
+    $modelo = $config.Modelos | Where-Object { $_.Numero -eq $selected } | Select-Object -First 1
+    if (-not $modelo) {
+        Write-Host "Modelo inválido!" -ForegroundColor Red
+        exit
+    }
+
+    Write-Host "`n=== INICIANDO INSTALAÇÃO: $($modelo.Nome) ===" -ForegroundColor Magenta
+
+    # [1/4] Download
+    Write-Host "`n[1/4] Baixando drivers..." -ForegroundColor Cyan
+    $tempFile = "$env:TEMP\driver_bematech_$(Get-Date -Format 'yyyyMMddHHmmss').zip"
+    try {
+        (New-Object System.Net.WebClient).DownloadFile($config.UrlDownload, $tempFile)
+    }
+    catch {
+        throw "Falha no download: $_"
+    }
+
+    # [2/4] Extração
+    Write-Host "[2/4] Extraindo arquivos..." -ForegroundColor Cyan
+    $extractPath = "$env:TEMP\driver_extract_$(Get-Date -Format 'HHmmss')"
+    Expand-Archive -Path $tempFile -DestinationPath $extractPath -Force
+
+    # [3/4] Instalação
+    Write-Host "[3/4] Instalando driver..." -ForegroundColor Yellow
+    $driver = Get-ChildItem -Path $extractPath -Recurse -File |
+              Where-Object { $_.Name -like $modelo.PadraoArquivo } |
+              Select-Object -First 1
+
+    if (-not $driver) {
+        throw "Driver não encontrado no arquivo ZIP!"
+    }
+
+    $process = Start-Process -FilePath $driver.FullName -ArgumentList "/S" -PassThru -Wait
+    if ($process.ExitCode -ne 0) {
+        throw "Instalação falhou (Código: $($process.ExitCode))"
+    }
+
+    # [4/4] Configuração
+    Write-Host "[4/4] Configurando impressora..." -ForegroundColor Cyan
+    Start-Sleep -Seconds 5  # Aguarda o sistema registrar
+
+    # Detecção e configuração da porta
+    $portaCOM = Get-PortaCOM -modelo $modelo.Nome
+    Write-Host "  → Porta detectada: $portaCOM" -ForegroundColor Green
+
+    if (Set-ConfiguracaoImpressora -nomesPossiveis $modelo.NomesPossiveis -portaCOM $portaCOM) {
+        if (Send-TesteImpressao -portaCOM $portaCOM) {
+            Write-Host "`n✓ Teste de impressão realizado com sucesso!" -ForegroundColor Green
+        }
+    }
+
+    Write-Host "`nINSTALAÇÃO CONCLUÍDA COM SUCESSO!" -ForegroundColor Green -BackgroundColor Black
+}
+catch {
+    Write-Host "`nERRO CRÍTICO: $($_.Exception.Message)" -ForegroundColor Red -BackgroundColor Black
+    Write-Host "Linha: $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor Yellow
+}
+finally {
+    # Limpeza
+    if (Test-Path $tempFile) { Remove-Item $tempFile -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $extractPath) { Remove-Item $extractPath -Recurse -Force -ErrorAction SilentlyContinue }
+    
+    Write-Host "`nPressione qualquer tecla para sair..." -ForegroundColor Yellow
+    $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+}
